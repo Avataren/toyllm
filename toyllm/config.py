@@ -35,7 +35,7 @@ class TrainConfig:
     eval_iters: int = 50
     sample_interval: int = 1000
     save_interval: int = 1000
-    keep_last_k: int = 3
+    keep_last_k: int = 40
     milestone_interval: int = 10_000
     log_path: str = "checkpoints/train_log.jsonl"
     seed: int = 1337

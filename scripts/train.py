@@ -163,10 +163,17 @@ def main():
             with torch.autocast(device_type="cuda", dtype=torch.bfloat16):
                 _, loss = model(x, y)
                 loss = loss / tcfg.grad_accum_steps
+            if not torch.isfinite(loss):
+                raise RuntimeError(
+                    f"Non-finite loss ({loss.item()}) at step {step}, micro-batch {micro}. "
+                    f"Halting immediately rather than continuing to train a corrupted model "
+                    f"or overwrite good checkpoints. Resume from the last good checkpoint "
+                    f"(see checkpoints/ckpt_*.pt) and investigate before retrying."
+                )
             loss.backward()
             loss_accum += loss.item()
 
-        torch.nn.utils.clip_grad_norm_(model.parameters(), tcfg.grad_clip)
+        grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), tcfg.grad_clip)
         optimizer.step()
 
         if step % args.log_every == 0:
@@ -176,16 +183,18 @@ def main():
             toks_per_sec = tokens_per_step * args.log_every / dt if step > start_step else 0
             mem_gb = torch.cuda.max_memory_allocated() / 1e9
             pct = 100.0 * step / tcfg.max_steps
+            gn = grad_norm.item()
             print(f"step {step:>7} ({pct:5.1f}%) | loss {loss_accum:.4f} | lr {lr:.2e} | "
-                  f"tok/s {toks_per_sec:,.0f} | peak_mem {mem_gb:.1f}GB")
+                  f"grad_norm {gn:.2f} | tok/s {toks_per_sec:,.0f} | peak_mem {mem_gb:.1f}GB")
             log_f.write(json.dumps({
                 "step": step, "progress_pct": pct, "train_loss": loss_accum, "lr": lr,
-                "tok_per_sec": toks_per_sec, "peak_mem_gb": mem_gb,
+                "grad_norm": gn, "tok_per_sec": toks_per_sec, "peak_mem_gb": mem_gb,
                 "time": time.time(),
             }) + "\n")
             log_f.flush()
             tb.add_scalar("train/loss", loss_accum, step)
             tb.add_scalar("train/lr", lr, step)
+            tb.add_scalar("train/grad_norm", gn, step)
             tb.add_scalar("train/tokens_per_sec", toks_per_sec, step)
             tb.add_scalar("train/peak_mem_gb", mem_gb, step)
             tb.add_scalar("train/progress_pct", 100.0 * step / tcfg.max_steps, step)
