@@ -1,0 +1,9 @@
+.venv/
+data/
+checkpoints/
+logs/
+__pycache__/
+*.pyc
+.cache/
+wandb/
+.claude/

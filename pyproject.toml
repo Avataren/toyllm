@@ -1,0 +1,16 @@
+[project]
+name = "toyllm"
+version = "0.1.0"
+description = "Pretraining a ~1B param LLM from scratch on a single RX 7900 XTX"
+requires-python = ">=3.12"
+dependencies = [
+    "torch",
+    "datasets",
+    "tokenizers",
+    "numpy",
+    "tqdm",
+    "tensorboard",
+]
+
+[tool.setuptools.packages.find]
+include = ["toyllm*"]
