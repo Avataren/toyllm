@@ -111,8 +111,7 @@ def main():
 
     ckpt_dir = Path(tcfg.checkpoint_dir)
     ckpt_dir.mkdir(parents=True, exist_ok=True)
-    log_path = Path(tcfg.log_path)
-    log_path.parent.mkdir(parents=True, exist_ok=True)
+    log_path = ckpt_dir / "train_log.jsonl"
 
     tok = ToyTokenizer(args.tokenizer)
     mcfg.vocab_size = tok.vocab_size

@@ -37,6 +37,5 @@ class TrainConfig:
     save_interval: int = 1000
     keep_last_k: int = 40
     milestone_interval: int = 10_000
-    log_path: str = "checkpoints/train_log.jsonl"
     seed: int = 1337
     compile: bool = False
