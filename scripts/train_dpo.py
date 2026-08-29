@@ -39,7 +39,7 @@ def load_weights_only(model, src_path: Path, mcfg: ModelConfig, device: str, lab
 
 
 @torch.no_grad()
-def evaluate_dpo(policy, ref, dataset, tcfg: TrainConfig, beta: float, device: str):
+def evaluate_dpo(policy, ref, dataset, tcfg: TrainConfig, beta: float, device: str, length_normalize: bool):
     policy.eval()
     accs, losses = [], []
     for _ in range(tcfg.eval_iters):
@@ -47,8 +47,8 @@ def evaluate_dpo(policy, ref, dataset, tcfg: TrainConfig, beta: float, device: s
         x_cat = torch.cat([cx, rx])
         y_cat = torch.cat([cy, ry])
         with torch.autocast(device_type="cuda", dtype=torch.bfloat16):
-            pol_logp = sequence_logprobs(policy, x_cat, y_cat)
-            ref_logp = sequence_logprobs(ref, x_cat, y_cat)
+            pol_logp = sequence_logprobs(policy, x_cat, y_cat, length_normalize)
+            ref_logp = sequence_logprobs(ref, x_cat, y_cat, length_normalize)
         pol_c, pol_r = pol_logp.chunk(2)
         ref_c, ref_r = ref_logp.chunk(2)
         logits = beta * ((pol_c - ref_c) - (pol_r - ref_r))
@@ -73,7 +73,17 @@ def main():
                           "Ignored for the policy if --resume finds an existing run in --checkpoint-dir "
                           "(the reference model always loads from here, every run).")
     ap.add_argument("--resume", action="store_true", help="resume this DPO run from its own checkpoint-dir")
-    ap.add_argument("--beta", type=float, default=0.1, help="DPO temperature; higher = stays closer to ref model")
+    ap.add_argument("--beta", type=float, default=2.0,
+                     help="DPO temperature; higher = stays closer to ref model. Calibrated for "
+                          "length-normalized (mean per-token) log-probs — see --no-length-normalize.")
+    ap.add_argument("--no-length-normalize", action="store_true",
+                     help="Use raw summed log-probs instead of the mean per-token log-prob. Not "
+                          "recommended: summing lets the policy inflate its reward margin by simply "
+                          "generating more tokens, which in practice caused repetition-loop "
+                          "degeneration within a few hundred steps (chosen responses in preference "
+                          "data tend to run longer than rejected ones). If you do use this, drop "
+                          "--beta back down (e.g. 0.1) to compensate for the much larger log-prob "
+                          "magnitudes.")
     ap.add_argument("--max-steps", type=int, default=1_000)
     ap.add_argument("--warmup-steps", type=int, default=50)
     ap.add_argument("--lr", type=float, default=5e-6)
@@ -84,9 +94,9 @@ def main():
                      help="each step forwards 2x this many sequences (chosen+rejected concatenated)")
     ap.add_argument("--grad-accum-steps", type=int, default=32)
     ap.add_argument("--eval-interval", type=int, default=50)
-    ap.add_argument("--eval-iters", type=int, default=20)
-    ap.add_argument("--save-interval", type=int, default=100)
-    ap.add_argument("--sample-interval", type=int, default=100)
+    ap.add_argument("--eval-iters", type=int, default=40)
+    ap.add_argument("--save-interval", type=int, default=50)
+    ap.add_argument("--sample-interval", type=int, default=50)
     ap.add_argument("--log-every", type=int, default=10)
     ap.add_argument("--compile", action="store_true")
     args = ap.parse_args()
@@ -163,7 +173,8 @@ def main():
 
     underlying_policy = policy._orig_mod if hasattr(policy, "_orig_mod") else policy
     n_params = underlying_policy.num_params()
-    print(f"policy params: {n_params:,} ({n_params/1e6:.1f}M) | beta={args.beta}")
+    print(f"policy params: {n_params:,} ({n_params/1e6:.1f}M) | beta={args.beta} | "
+          f"length_normalize={not args.no_length_normalize}")
     print(f"dpo train config: {asdict(tcfg)}")
     print(f"train pairs: {len(train_ds):,} | val pairs: {len(val_ds):,}")
 
@@ -185,10 +196,11 @@ def main():
             x_cat = torch.cat([cx, rx])
             y_cat = torch.cat([cy, ry])
 
+            length_normalize = not args.no_length_normalize
             with torch.autocast(device_type="cuda", dtype=torch.bfloat16):
-                pol_logp = sequence_logprobs(policy, x_cat, y_cat)
+                pol_logp = sequence_logprobs(policy, x_cat, y_cat, length_normalize)
             with torch.no_grad(), torch.autocast(device_type="cuda", dtype=torch.bfloat16):
-                ref_logp = sequence_logprobs(ref, x_cat, y_cat)
+                ref_logp = sequence_logprobs(ref, x_cat, y_cat, length_normalize)
 
             pol_c, pol_r = pol_logp.chunk(2)
             ref_c, ref_r = ref_logp.chunk(2)
@@ -232,7 +244,8 @@ def main():
             tb.add_scalar("train/peak_mem_gb", mem_gb, step)
 
         if step > start_step and step % tcfg.eval_interval == 0:
-            val_loss, val_acc = evaluate_dpo(policy, ref, val_ds, tcfg, args.beta, device)
+            val_loss, val_acc = evaluate_dpo(policy, ref, val_ds, tcfg, args.beta, device,
+                                              length_normalize=not args.no_length_normalize)
             print(f"  [eval] step {step} val_loss {val_loss:.4f} val_acc {val_acc:.3f}")
             log_f.write(json.dumps({
                 "step": step, "val_loss": val_loss, "val_acc": val_acc, "time": time.time(),

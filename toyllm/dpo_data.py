@@ -43,14 +43,27 @@ class DPODataset:
         return to_device(self.chosen_x), to_device(self.chosen_y), to_device(self.rejected_x), to_device(self.rejected_y)
 
 
-def sequence_logprobs(model, x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
-    """Sum of per-token log-probs of the target sequence y under model(x),
-    restricted to positions where y != -1 (ToyLLM's ignore_index) — i.e. the
-    assistant-response tokens packed by pack_example. Returns one scalar
-    log-prob per row, shape (B,)."""
+def sequence_logprobs(model, x: torch.Tensor, y: torch.Tensor, length_normalize: bool = True) -> torch.Tensor:
+    """Per-token log-probs of the target sequence y under model(x), restricted
+    to positions where y != -1 (ToyLLM's ignore_index) — i.e. the
+    assistant-response tokens packed by pack_example. Returns one scalar per
+    row, shape (B,).
+
+    length_normalize=True (default) averages over the trainable tokens
+    instead of summing them. Plain summed log-probs give a raw DPO objective
+    a cheap way to "win": since chosen responses in preference data (e.g.
+    ultrafeedback) tend to run longer/more elaborate than rejected ones,
+    summing lets the policy inflate its reward margin by generating more
+    tokens — in practice this showed up as repetition-loop degeneration
+    within a few hundred steps. Averaging removes that incentive; --beta
+    needs to be scaled up accordingly since per-token log-prob differences
+    are much smaller in magnitude than their sums (see train_dpo.py)."""
     logits, _ = model(x)
     logp = F.log_softmax(logits.float(), dim=-1)
     mask = y != -1
     y_safe = y.clamp(min=0)
     token_logp = torch.gather(logp, 2, y_safe.unsqueeze(-1)).squeeze(-1)
-    return (token_logp * mask).sum(dim=1)
+    token_logp = token_logp * mask
+    if length_normalize:
+        return token_logp.sum(dim=1) / mask.sum(dim=1).clamp(min=1)
+    return token_logp.sum(dim=1)

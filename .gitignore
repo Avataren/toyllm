@@ -4,6 +4,7 @@ checkpoints/
 checkpoints_frozen/
 checkpoints_sft/
 checkpoints_dpo/
+checkpoints_dpo*/
 logs/
 __pycache__/
 *.pyc
