@@ -61,11 +61,13 @@ def evaluate(model, dataset, tcfg: TrainConfig, device: str):
 
 
 @torch.no_grad()
-def sample_text(model, tok: ToyTokenizer, device: str, prompt: str = "The", max_new_tokens: int = 100):
+def sample_text(model, tok: ToyTokenizer, device: str, prompt: str = "The", max_new_tokens: int = 100,
+                 repetition_penalty: float = 1.0):
     model.eval()
     ids = torch.tensor([tok.encode(prompt)], dtype=torch.long, device=device)
     with torch.autocast(device_type="cuda", dtype=torch.bfloat16):
-        out = model.generate(ids, max_new_tokens=max_new_tokens, eos_id=tok.eos_id)
+        out = model.generate(ids, max_new_tokens=max_new_tokens, eos_id=tok.eos_id,
+                              repetition_penalty=repetition_penalty)
     model.train()
     return tok.decode(out[0].tolist())
 
@@ -76,6 +78,12 @@ def main():
     ap.add_argument("--checkpoint-dir", default="checkpoints")
     ap.add_argument("--tokenizer", default="data/tokenizer/tokenizer.json")
     ap.add_argument("--resume", action="store_true")
+    ap.add_argument("--init-from-checkpoint", default=None,
+                     help="Load model weights only (no optimizer state, no step count) from this "
+                          "checkpoint path, then start a fresh schedule at step 0. For post-training "
+                          "(SFT/DPO) runs that should begin from a pretrained base without touching "
+                          "it or its optimizer state. Ignored if --resume finds an existing "
+                          "checkpoint in --checkpoint-dir (so it's safe to pass both every time).")
     ap.add_argument("--max-steps", type=int, default=None)
     ap.add_argument("--warmup-steps", type=int, default=None)
     ap.add_argument("--seq-len", type=int, default=None)
@@ -134,6 +142,24 @@ def main():
         optimizer.load_state_dict(payload["optimizer"])
         start_step = payload["step"] + 1
         print(f"resumed from step {start_step}")
+    elif args.init_from_checkpoint:
+        # Weights-only init: this is opened read-only and never written back to,
+        # so the source checkpoint (e.g. a frozen pretrain milestone) is untouched.
+        src_path = Path(args.init_from_checkpoint)
+        payload = load_checkpoint(src_path, map_location=device)
+        src_cfg = payload.get("model_cfg")
+        if src_cfg is not None and (src_cfg.vocab_size, src_cfg.hidden_size, src_cfg.n_layers) != \
+                (mcfg.vocab_size, mcfg.hidden_size, mcfg.n_layers):
+            raise ValueError(
+                f"--init-from-checkpoint architecture mismatch: source has "
+                f"(vocab={src_cfg.vocab_size}, hidden={src_cfg.hidden_size}, layers={src_cfg.n_layers}), "
+                f"current run configured for (vocab={mcfg.vocab_size}, hidden={mcfg.hidden_size}, "
+                f"layers={mcfg.n_layers}). Match --n-layers/--hidden-size/tokenizer to the source, "
+                f"or double-check you pointed at the right checkpoint."
+            )
+        (model._orig_mod if hasattr(model, "_orig_mod") else model).load_state_dict(payload["model"])
+        print(f"initialized weights from {src_path} (source step {payload['step']}); "
+              f"starting fresh optimizer/schedule at step 0")
 
     # tcfg.seed only needs to be reproducible for the (deterministic) model
     # init above; re-seed from OS entropy now so data sampling in get_batch()
@@ -209,6 +235,9 @@ def main():
             text = sample_text(model, tok, device)
             print(f"  [sample] {text!r}")
             tb.add_text("sample", text, step)
+            text_rp = sample_text(model, tok, device, repetition_penalty=1.3)
+            print(f"  [sample rep_penalty=1.3] {text_rp!r}")
+            tb.add_text("sample_rep_penalty", text_rp, step)
 
         if step > start_step and step % tcfg.save_interval == 0:
             underlying = model._orig_mod if hasattr(model, "_orig_mod") else model

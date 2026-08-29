@@ -22,6 +22,7 @@ def main():
     ap.add_argument("--max-new-tokens", type=int, default=200)
     ap.add_argument("--temperature", type=float, default=0.8)
     ap.add_argument("--top-k", type=int, default=50)
+    ap.add_argument("--repetition-penalty", type=float, default=1.0)
     args = ap.parse_args()
 
     device = "cuda" if torch.cuda.is_available() else "cpu"
@@ -41,6 +42,7 @@ def main():
         out = model.generate(
             ids, max_new_tokens=args.max_new_tokens,
             temperature=args.temperature, top_k=args.top_k, eos_id=tok.eos_id,
+            repetition_penalty=args.repetition_penalty,
         )
     print(tok.decode(out[0].tolist()))
 

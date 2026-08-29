@@ -153,12 +153,23 @@ class ToyLLM(nn.Module):
 
     @torch.no_grad()
     def generate(self, idx: torch.Tensor, max_new_tokens: int, temperature: float = 0.8, top_k: int = 50,
-                 eos_id: int | None = None):
+                 eos_id: int | None = None, repetition_penalty: float = 1.0):
         self.eval()
         for _ in range(max_new_tokens):
             idx_cond = idx[:, -self.cfg.max_seq_len :]
             logits, _ = self(idx_cond)
-            logits = logits[:, -1, :] / max(temperature, 1e-6)
+            logits = logits[:, -1, :]
+            if repetition_penalty != 1.0:
+                # HF-style penalty: divide logits of already-seen tokens by the
+                # penalty (or multiply, if negative), applied before temperature
+                # so it scales with the rest of the distribution consistently.
+                for b in range(idx.size(0)):
+                    seen = idx[b].unique()
+                    seen_logits = logits[b, seen]
+                    logits[b, seen] = torch.where(
+                        seen_logits < 0, seen_logits * repetition_penalty, seen_logits / repetition_penalty
+                    )
+            logits = logits / max(temperature, 1e-6)
             if top_k is not None:
                 v, _ = torch.topk(logits, min(top_k, logits.size(-1)))
                 logits[logits < v[:, [-1]]] = -float("inf")
