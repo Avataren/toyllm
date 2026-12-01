@@ -12,9 +12,15 @@ experiments — SFT, DPO, or anything else — always have an untouched base to
 restart from. Post-training (SFT, then DPO) works mechanically but hasn't
 produced a reliable assistant, and [benchmarking](#evaluation) shows why:
 the bottleneck is the base model's knowledge, which post-training can't
-add. The current step is [mid-training](#mid-training-continued-pretraining)
-— continued pretraining on a knowledge-dense mixture — before redoing SFT
-on top of it.
+add. [Mid-training](#mid-training-continued-pretraining) on a
+knowledge-dense mixture didn't change that (benchmark average 48.0 → 48.2).
+
+The current chat model is `checkpoints_grpo/final.pt`: the mid-trained model,
+chat-tuned on smol-smoltalk, then trained with
+[GRPO on trivia](#rl-grpo-on-trivia). GRPO didn't add knowledge either, but
+it is the first post-training step that raised accuracy. The model now
+gives answers it only half-knew much more reliably: held-out trivia
+accuracy went from 27% to 50%.
 
 ## Setup
 
@@ -27,8 +33,8 @@ pip install datasets tokenizers numpy tqdm tensorboard
 
 Verified: torch 2.9.1+rocm6.4 on gfx1100 (RX 7900 XTX), bf16 matmul ~44 TFLOPS,
 SDPA flash/memory-efficient backends work with
-`TORCH_ROCM_AOTRITON_ENABLE_EXPERIMENTAL=1` (train.py/sample.py set this
-automatically). Note: `expandable_segments` (a common CUDA OOM-fragmentation
+`TORCH_ROCM_AOTRITON_ENABLE_EXPERIMENTAL=1` (every script that runs the
+model sets this automatically). Note: `expandable_segments` (a common CUDA OOM-fragmentation
 mitigation) is not supported on this ROCm build, so it isn't used.
 
 ## Pipeline
@@ -48,8 +54,8 @@ mitigation) is not supported on this ROCm build, so it isn't used.
 Post-pretraining (see [Post-training: SFT and DPO](#post-training-sft-and-dpo)
 for details):
 
-6. `python scripts/prepare_sft_data.py --dataset smoltalk` — pack chat data
-   into fixed-length SFT examples.
+6. `python scripts/prepare_sft_data.py --dataset smoltalk` (or
+   `smol-smoltalk`) — pack chat data into fixed-length SFT examples.
 7. `python scripts/train_sft.py` — instruction-tune from a frozen pretrain
    checkpoint into `checkpoints_sft/`.
 8. `python scripts/prepare_dpo_data.py --dataset ultrafeedback` — pack
@@ -57,16 +63,26 @@ for details):
 9. `python scripts/train_dpo.py` — preference-optimize from the SFT
    checkpoint into `checkpoints_dpo/`.
 
-Evaluation and mid-training (see [Evaluation](#evaluation) and
-[Mid-training](#mid-training-continued-pretraining)):
+Evaluation, mid-training and RL (see [Evaluation](#evaluation),
+[Mid-training](#mid-training-continued-pretraining) and
+[RL: GRPO on trivia](#rl-grpo-on-trivia)):
 
 10. `python scripts/eval_bench.py --checkpoint <ckpt>` — zero-shot
     benchmark suite (lm-eval-harness formulations), a few minutes per
     checkpoint.
-11. `./scripts/prepare_midtrain_data.sh` — stream the mid-training mixture
+11. `python scripts/chat.py --checkpoint <ckpt>` — chat with a checkpoint;
+    `--script scratch_conversation.txt` runs the fixed multi-turn test.
+12. `./scripts/prepare_midtrain_data.sh` — stream the mid-training mixture
     into `data/midtrain/`.
-12. `./midtrain.sh` — continued pretraining from the frozen base into
+13. `./midtrain.sh` — continued pretraining from the frozen base into
     `checkpoints_midtrain/` (stop/resume with `./stop.sh` / `./midtrain.sh`).
+14. `./sft_smol.sh` — SFT of the mid-trained model on smol-smoltalk into
+    `checkpoints_sft_smol/` (stop/resume the same way).
+15. `python scripts/prepare_grpo_data.py --checkpoint checkpoints_sft_smol/milestone_6249.pt`
+    — score TriviaQA questions with the chat model and keep the ones it
+    half-knows, in `data/grpo_trivia/`.
+16. `python scripts/train_grpo.py` — GRPO from the SFT smol checkpoint into
+    `checkpoints_grpo/`.
 
 ## Model
 
@@ -121,7 +137,7 @@ then open http://localhost:6006. Scalars: `train/loss`, `train/lr`,
 `val/loss`; plus periodic generated-text samples under the Text tab.
 
 Post-training runs log to their own `tb/` dirs (`checkpoints_sft/tb`,
-`checkpoints_dpo/tb`) — run a second TensorBoard instance on another port
+`checkpoints_dpo/tb`, `checkpoints_grpo/tb`, ...) — run a second TensorBoard instance on another port
 rather than pointing at `checkpoints/tb`, e.g.
 `tensorboard --logdir checkpoints_sft/tb --port 6007 --bind_all`, so the
 pretraining dashboard on 6006 keeps working undisturbed.
@@ -137,7 +153,7 @@ cosine LR schedule decays smoothly across the whole run). Then just:
 ```
 
 `resume.sh` refuses to double-launch if training is already running.
-`stop.sh` is safe to run anytime — checkpoints are written atomically, so
+`stop.sh` also stops SFT and DPO runs, and is safe to run anytime — checkpoints are written atomically, so
 worst case you lose progress back to the last `save_interval` boundary
 (every 25 steps here). Both scripts hardcode the current run's settings
 (`micro-batch-size 4, grad-accum-steps 30, seq-len 4096, max-steps 20285,
@@ -178,6 +194,7 @@ Dataset presets:
 | Stage | `--dataset` | Source | Notes |
 |---|---|---|---|
 | SFT | `smoltalk` (default) | `HuggingFaceTB/smoltalk`, config `all` | Purpose-built instruction data for small models |
+| SFT | `smol-smoltalk` | `HuggingFaceTB/smol-smoltalk` | The SmolLM2 authors' cut of smoltalk for sub-1B models (what SmolLM2-360M-Instruct was trained on) |
 | SFT | `ultrafeedback` | `HuggingFaceH4/ultrafeedback_binarized`, split `train_sft` | The dataset's own recommended SFT split (best response per prompt) |
 | DPO | `ultrafeedback` (default) | `HuggingFaceH4/ultrafeedback_binarized`, split `train_prefs` | Chosen/rejected pairs sharing a prompt, GPT-4-scored |
 
@@ -197,12 +214,27 @@ so every chat test ran on a format the model was never trained on. Fixing
 it doesn't change greedy answers, but sampled DPO v3 answers to the
 factual probe below went from 28/120 to 51/120 correct.
 
-**Results so far:** SFT v1 (50k smoltalk, 2.6 epochs) and SFT v2 (100k, 4
-epochs, `checkpoints_sft_v2/`, current best) both run; DPO v1 collapsed
-into repetition loops (fixed by length-normalized log-probs), and DPO v2/v3
-avoid that but stay confabulation-prone ("Paris ... population of
-approximately 1.7 billion"). The [evaluation](#evaluation) section shows
+**Results:** SFT v1 (50k smoltalk, 2.6 epochs) and SFT v2 (100k, 4
+epochs, `checkpoints_sft_v2/`) were trained from the base model. DPO v1
+collapsed into repetition loops (fixed by length-normalized log-probs).
+DPO v2/v3 avoid that but stay confabulation-prone ("Paris ... population
+of approximately 1.7 billion"). The [evaluation](#evaluation) section shows
 that this isn't a post-training problem.
+
+SFT smol (`./sft_smol.sh`, into `checkpoints_sft_smol/`) was trained from
+the mid-trained checkpoint: smol-smoltalk, 400k conversations for one epoch,
+with the same compute and LR as SFT v2. Its style is better than v2's: it
+stays in its assistant role, uses lists and code blocks, and drops v2's odd
+"as an AI I can't" refusals. Its facts are no better (24/40 greedy on the
+chat-format probe, the same as v2). It still forgets earlier turns, ignores
+length limits like "two sentences", and gets things wrong. GRPO on top of it
+([below](#rl-grpo-on-trivia)) is the step that did raise factual accuracy.
+
+`train_sft.py --max-memory-gb N` hard-caps the run's GPU memory, e.g. to
+leave room for a game. Pair it with a small `--micro-batch-size`, because
+going over the cap is an out-of-memory error, not a slowdown. `sft_smol.sh`
+defaults to a 12GB cap with micro-batch 1 (~6.8k tok/s).
+`MICRO=4 MEM=24 ./sft_smol.sh` runs at full speed (~13k tok/s).
 
 ## Evaluation
 
@@ -215,22 +247,24 @@ model predicts more FineWeb-Edu) or DPO `val_acc` (how well it ranks
 ultrafeedback pairs), these measure capability, so this is the number to
 check before and after any intervention.
 
-| task (metric) | toyllm base | SFT v2 | DPO v3 | Pythia-410M | SmolLM2-360M |
-|---|---|---|---|---|---|
-| training tokens | 10B | | | 300B | 4T |
-| hellaswag (acc_norm) | 37.9 | 38.7 | 38.9 | 40.4 | 56.3 |
-| arc_easy (acc) | **55.6** | 53.0 | 53.7 | 51.6 | 70.3 |
-| arc_challenge (acc_norm) | **27.1** | 27.8 | 27.7 | 23.7 | 38.2 |
-| piqa (acc_norm) | 66.3 | 65.2 | 64.6 | 67.1 | 71.9 |
-| winogrande (acc) | 50.7 | 51.1 | 50.6 | 52.4 | 59.2 |
-| openbookqa (acc_norm) | **33.2** | 31.8 | 32.4 | 30.0 | 37.0 |
-| sciq (acc) | 78.6 | 78.9 | 79.8 | 80.7 | 91.0 |
-| lambada (acc) | 34.2 | 35.0 | 36.2 | 47.3 | 53.1 |
-| lambada (ppl) | 34.6 | 33.9 | 33.2 | 12.8 | 9.4 |
-| **average** | **48.0** | 47.7 | 48.0 | 49.2 | 59.6 |
+| task (metric) | toyllm base | SFT v2 | DPO v3 | mid-trained | SFT smol | GRPO | Pythia-410M | SmolLM2-360M |
+|---|---|---|---|---|---|---|---|---|
+| training tokens | 10B | | | 11B | | | 300B | 4T |
+| hellaswag (acc_norm) | 37.9 | 38.7 | 38.9 | 38.3 | 38.1 | 38.2 | 40.4 | 56.3 |
+| arc_easy (acc) | **55.6** | 53.0 | 53.7 | 55.4 | 53.9 | 54.2 | 51.6 | 70.3 |
+| arc_challenge (acc_norm) | **27.1** | 27.8 | 27.7 | 28.2 | 27.4 | 27.0 | 23.7 | 38.2 |
+| piqa (acc_norm) | 66.3 | 65.2 | 64.6 | 66.1 | 66.2 | 65.9 | 67.1 | 71.9 |
+| winogrande (acc) | 50.7 | 51.1 | 50.6 | 50.0 | 51.7 | 52.2 | 52.4 | 59.2 |
+| openbookqa (acc_norm) | **33.2** | 31.8 | 32.4 | 33.0 | 32.0 | 31.6 | 30.0 | 37.0 |
+| sciq (acc) | 78.6 | 78.9 | 79.8 | 78.4 | 80.9 | 80.2 | 80.7 | 91.0 |
+| lambada (acc) | 34.2 | 35.0 | 36.2 | 36.3 | 35.7 | 35.9 | 47.3 | 53.1 |
+| lambada (ppl) | 34.6 | 33.9 | 33.2 | 30.4 | 34.1 | 33.2 | 12.8 | 9.4 |
+| **average** | **48.0** | 47.7 | 48.0 | 48.2 | 48.2 | 48.2 | 49.2 | 59.6 |
 
-(Reference models were run through the same harness via a small
-`transformers` wrapper, not quoted from papers.)
+SFT v2 and DPO v3 were trained from the base model. SFT smol was trained
+from the mid-trained model, and GRPO from SFT smol. (Reference models were
+run through the same harness via a small `transformers` wrapper, not quoted
+from papers.)
 
 What this says:
 
@@ -248,15 +282,20 @@ What this says:
   president, and it can't do 7x8. SFT v2 gets 23/40 and fixes about as many
   answers as it breaks. The confabulation seen in every SFT/DPO run comes
   from the base model, so more SFT/DPO tuning can't fix it.
+- Nothing since has moved the average either: mid-training, SFT smol and
+  GRPO all score 48.2. Mid-training's only real gain is on LAMBADA. GRPO's
+  large trivia gains ([below](#rl-grpo-on-trivia)) don't show up here,
+  which fits GRPO sharpening the recall of facts the model half-knows
+  rather than adding capability.
 - Sampling temperature matters a lot at this size. On the same probe, SFT
   v2 got ~50% right at T=0.3-0.5 but 35% at T=0.8, which is why
   `scripts/chat.py` now defaults to 0.5.
 
 ## Mid-training (continued pretraining)
 
-Since the bottleneck is the base model, the next step is more pretraining,
-on better data. FineWeb-Edu `sample-10BT` is already used up
-(`data/prepare_state.json`), so new data is needed either way.
+Since the bottleneck is the base model, the next step was more pretraining,
+on better data. FineWeb-Edu `sample-10BT` was already used up
+(`data/prepare_state.json`), so it needed new data either way.
 `scripts/prepare_midtrain_data.sh` streams a 1B-token mixture into
 `data/midtrain/` (~2GB, a few minutes):
 
@@ -270,12 +309,114 @@ on better data. FineWeb-Edu `sample-10BT` is already used up
 `./midtrain.sh` then continues training from the frozen base checkpoint
 (read-only, as always) into `checkpoints_midtrain/`. The LR is re-warmed to
 1e-4 over 100 steps, then cosine-decayed to 1e-5 over 2035 steps (1B
-tokens, ~30h with `--compile`); the decay on high-quality data is where
-annealing's gains come from. It stops and resumes like pretraining
-(`./stop.sh`, then `./midtrain.sh` again) and keeps at most 2 rolling
-checkpoints, ~18GB.
+tokens, ~30h with `--compile`). The hope was that decaying the LR on
+high-quality data would add an annealing gain. It stops and resumes like
+pretraining (`./stop.sh`, then `./midtrain.sh` again) and keeps at most 2
+rolling checkpoints, ~18GB.
 
-When it finishes: run `eval_bench.py` on it and compare against the 48.0
-above. If it helped, redo SFT from it, preferably on
-`--dataset smol-smoltalk` (the SmolLM2 authors' cut of smoltalk for
-sub-1B models), then rerun the benchmarks and the chat probe.
+**Result: it didn't help.** The benchmark average went from 48.0 to 48.2,
+and every task stayed within noise except LAMBADA (acc 34.2 → 36.3,
+perplexity 34.6 → 30.4), the narrative weakness Cosmopedia's stories were
+there for. On the few-shot fact probe it got 19/40, against the base
+model's 22/40: noise, not a gain. In hindsight:
+
+- Pretraining had already cosine-decayed its LR from 3e-4 to 3e-5 at the
+  very end (`logs/train.log`), so the annealing gain was already used up.
+- 1B more tokens is only +10% data, which scaling trends value at a few
+  tenths of a point.
+
+The gap to SmolLM2-360M (4T tokens) is total training compute, not the data
+quality at the end of training, so another short mid-training phase isn't
+worth running. SFT was redone on the mid-trained model anyway (SFT smol,
+[above](#post-training-sft-and-dpo)), since it was no worse than the base.
+
+## RL: GRPO on trivia
+
+RL with a checkable reward can't add knowledge, but it can make a model say
+what it already half-knows more reliably. An earlier check on the
+mid-trained model measured that headroom. With few-shot prompting, greedy
+decoding got 19/40 on the fact probe, but at least one of 16 samples at
+T=1 was right on 32/40 questions (a few of those were lucky guesses of
+small numbers). Arithmetic had none: no two-digit addition was solved even
+once in 16 tries (0/20). So the experiment uses short-answer trivia, where
+there is something to reinforce.
+
+**Data** (`scripts/prepare_grpo_data.py`): the SFT smol model answered
+60,000 TriviaQA (`rc.nocontext`) training questions 8 times each at T=1.
+
+| right answers out of 8 | share of questions | used for |
+|---|---|---|
+| 0 | 89.8% | nothing (GRPO can't learn from a question it never gets right) |
+| 1-7 | 10.2% (6,118) | 400 held out for evaluation, 5,718 for training |
+| 8 | 5 questions | nothing (no difference within the group to learn from) |
+
+Two kinds of question are dropped first: ones that contain their own
+answer, and ones resembling a question from the 40-question probe, so the
+probe stays a fair test. A separate set of 1,500 unfiltered TriviaQA
+validation questions measures the overall effect. The run used
+`--pool 60000 --known 0`.
+
+**Reward** (`toyllm/trivia.py`): 1 if an accepted alias of the answer
+appears as whole words in the normalized answer, the answer finishes within
+64 tokens, and it doesn't hedge with "or" ("Paris or Lyon"); otherwise 0.
+The model answers in full sentences, so the check has to be containment,
+not exact match. The finish and no-hedging conditions stop the model from
+gaming containment by listing guesses.
+
+**Training** (`scripts/train_grpo.py`):
+
+- Each step samples 8 answers to each of 64 questions (T=1, at most 64
+  tokens) with `toyllm/rollout.py`, a KV-cached batched sampler.
+- Advantage = reward − the group's mean reward, without dividing by the
+  group's standard deviation (the "Dr. GRPO" variant, which avoids
+  overweighting nearly-solved and nearly-hopeless questions).
+- One gradient step per batch of fresh samples, so training is fully
+  on-policy and needs no PPO clipping.
+- A per-token KL penalty (k3 estimator, β=0.04) toward the frozen starting
+  model; LR 2e-6.
+
+250 steps (~2.8 passes over the training questions) took ~40 minutes. The
+checkpoint is weights only (~2GB): `checkpoints_grpo/final.pt`.
+
+**Results** (greedy unless noted):
+
+| | SFT smol (start) | GRPO (step 250) |
+|---|---|---|
+| held-out half-known questions (400) | 27.3% | **49.7%** |
+| unfiltered TriviaQA validation (1,500) | 4.8% | **9.2%** |
+| 40-question probe | 24/40 | 24/40 |
+| 40-question probe, 3 samples each at T=0.5 | 57/120 | **73/120** |
+| benchmark average | 48.2 | 48.2 |
+
+| training curve (sampled, T=1), averaged over | first 25 steps | last 25 steps |
+|---|---|---|
+| reward | 0.21 | 0.36 |
+| answers hedging with "or" | 8.4% | 2.9% |
+| answer length (tokens) | 36 | 36 |
+| KL to the starting model | 0.02 | 0.055 |
+
+What it says:
+
+- **The gain carries over to new questions.** The 400 held-out questions
+  were never trained on, and their accuracy rose 22 points; one standard
+  error is about 2.5 points. Held-out accuracy levelled off at 48-50% from
+  about step 125, so more steps on the same questions won't add much. New
+  questions (e.g. Natural Questions) might.
+- **It isn't gaming the checker.** Lenient accuracy (the right answer
+  appears anywhere, regardless of hedging or finishing) rose in step with
+  the reward, 29.5% → 50.7% on the held-out set. Greedy answers stayed about
+  the same length (27 → 30 tokens).
+- **It sharpens recall; it doesn't teach.** Unfiltered TriviaQA accuracy
+  nearly doubled but is still 9%: 90% of questions were never answered right
+  in 8 tries, and RL can't help with those. The benchmarks didn't move, and
+  arithmetic is as wrong as before. On the probe, sampled answers are right
+  more often: for example, all 3 samples now say plants absorb carbon
+  dioxide, against 1 of 3 before. Greedy answers fixed one question (the
+  closest star is the Sun) and broke another ("We live on the planet
+  Mercury").
+- **No visible damage to chat.** The multi-turn test reads about the same
+  as SFT smol. It still forgets earlier turns and ignores length limits.
+
+Possible next steps: more question sources, to get past the plateau; and a
+small reward for saying "I'm not sure" on questions it gets wrong, which
+could cut down on confident confabulation in chat.
