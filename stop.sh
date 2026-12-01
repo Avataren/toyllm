@@ -4,7 +4,7 @@
 # save_interval boundary (every 25 steps).
 set -uo pipefail
 
-PIDS=$(pgrep -f "scripts/train.py" || true)
+PIDS=$(pgrep -f "scripts/train(_sft|_dpo)?\.py" || true)
 
 if [ -z "$PIDS" ]; then
     echo "No training process running."
@@ -15,7 +15,7 @@ echo "Stopping training (pid $PIDS)..."
 kill -TERM $PIDS
 
 for i in $(seq 1 15); do
-    if ! pgrep -f "scripts/train.py" > /dev/null; then
+    if ! pgrep -f "scripts/train(_sft|_dpo)?\.py" > /dev/null; then
         echo "Stopped cleanly."
         exit 0
     fi

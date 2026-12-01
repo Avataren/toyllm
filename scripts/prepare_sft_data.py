@@ -19,9 +19,16 @@ from toyllm.tokenizer import ToyTokenizer
 #   `messages` column — HuggingFaceH4's own recommended way to get SFT data
 #   out of this dataset before reusing it for DPO via "train_prefs" (see
 #   prepare_dpo_data.py). Good for pairing SFT + DPO from one data source.
+#
+# - smol-smoltalk: the SmolLM2 authors' cut of smoltalk for models <1B params
+#   (what SmolLM2-360M-Instruct was trained on) — drops the hardest/longest
+#   material (e.g. much of the competition math) that full smoltalk is heavy
+#   with and a ~500M model mostly learns to imitate the style of.
 PRESETS = {
     "smoltalk": dict(hf_name="HuggingFaceTB/smoltalk", hf_config="all",
                       split="train", field="messages"),
+    "smol-smoltalk": dict(hf_name="HuggingFaceTB/smol-smoltalk", hf_config=None,
+                           split="train", field="messages"),
     "ultrafeedback": dict(hf_name="HuggingFaceH4/ultrafeedback_binarized", hf_config=None,
                            split="train_sft", field="messages"),
 }

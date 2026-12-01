@@ -4,21 +4,27 @@ import numpy as np
 import torch
 
 
-def pack_example(tok, messages: list[dict], seq_len: int):
-    """Render a chat-format conversation (list of {"role", "content"} dicts)
-    into a fixed-length (x, y) pair for causal-LM fine-tuning.
+def render_chat(tok, messages: list[dict], add_generation_prompt: bool = False):
+    """The chat template: the single source of truth for how a conversation
+    becomes tokens, shared by training (pack_example) and inference
+    (scripts/chat.py, the SFT/DPO in-training samples). Each turn renders as
+
+        ### {Role}:\\n{content}<|endoftext|>\\n
 
     Plain-text role headers are used instead of dedicated chat tokens, since
     the pretraining tokenizer only has a single special token
     (`<|endoftext|>`) — adding real role tokens would mean resizing the
     (tied) embedding matrix. `<|endoftext|>` is reused as a turn separator.
 
-    y mirrors ToyLLM's `ignore_index=-1` convention: every position is -1
-    (skip in the loss) except assistant-turn content and its trailing
-    separator, so cross-entropy is only computed on the model's own words.
+    Returns (ids, trainable), where trainable[i] is 1 for assistant-turn
+    content and its trailing separator (the model's own words, and its stop
+    signal) and 0 elsewhere. add_generation_prompt appends an open
+    `### Assistant:\\n` header for the model to continue from.
 
-    Returns None if the example has nothing left to learn from after
-    truncation to seq_len+1 tokens (e.g. the only assistant turn got cut).
+    Inference must render prompts through this function rather than building
+    the string by hand: an earlier hand-built prompt silently dropped the
+    `<|endoftext|>` after every turn, so every chat test ran on a format the
+    model had never been trained on.
     """
     ids: list[int] = []
     trainable: list[int] = []
@@ -45,6 +51,32 @@ def pack_example(tok, messages: list[dict], seq_len: int):
         nl_ids = tok.encode("\n")
         ids.extend(nl_ids)
         trainable.extend([0] * len(nl_ids))
+
+    if add_generation_prompt:
+        header_ids = tok.encode("### Assistant:\n")
+        ids.extend(header_ids)
+        trainable.extend([0] * len(header_ids))
+    return ids, trainable
+
+
+def chat_prompt_ids(tok, messages: list[dict]) -> list[int]:
+    """Token ids for generating the next assistant turn after `messages`."""
+    return render_chat(tok, messages, add_generation_prompt=True)[0]
+
+
+def pack_example(tok, messages: list[dict], seq_len: int):
+    """Render a chat-format conversation (list of {"role", "content"} dicts)
+    into a fixed-length (x, y) pair for causal-LM fine-tuning, via
+    render_chat (see there for the template).
+
+    y mirrors ToyLLM's `ignore_index=-1` convention: every position is -1
+    (skip in the loss) except assistant-turn content and its trailing
+    separator, so cross-entropy is only computed on the model's own words.
+
+    Returns None if the example has nothing left to learn from after
+    truncation to seq_len+1 tokens (e.g. the only assistant turn got cut).
+    """
+    ids, trainable = render_chat(tok, messages)
 
     need = seq_len + 1
     if len(ids) > need:

@@ -19,6 +19,7 @@ from toyllm.checkpoint import load_checkpoint, prune_checkpoints, save_checkpoin
 from toyllm.config import ModelConfig, TrainConfig
 from toyllm.dpo_data import DPODataset, sequence_logprobs
 from toyllm.model import ToyLLM
+from toyllm.sft_data import chat_prompt_ids
 from toyllm.tokenizer import ToyTokenizer
 from train import build_optimizer, get_lr, sample_text
 
@@ -257,7 +258,7 @@ def main():
         if step > start_step and step % tcfg.sample_interval == 0:
             text = sample_text(
                 policy, tok, device,
-                prompt="### User:\nWhat is the capital of France?\n### Assistant:\n",
+                prompt_ids=chat_prompt_ids(tok, [{"role": "user", "content": "What is the capital of France?"}]),
                 max_new_tokens=100,
             )
             print(f"  [sample] {text!r}")

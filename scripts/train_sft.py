@@ -17,7 +17,7 @@ from torch.utils.tensorboard import SummaryWriter
 from toyllm.checkpoint import load_checkpoint, prune_checkpoints, save_checkpoint
 from toyllm.config import ModelConfig, TrainConfig
 from toyllm.model import ToyLLM
-from toyllm.sft_data import SFTDataset
+from toyllm.sft_data import SFTDataset, chat_prompt_ids
 from toyllm.tokenizer import ToyTokenizer
 from train import build_optimizer, evaluate, get_lr, sample_text
 
@@ -50,9 +50,18 @@ def main():
     ap.add_argument("--sample-interval", type=int, default=200)
     ap.add_argument("--log-every", type=int, default=10)
     ap.add_argument("--compile", action="store_true")
+    ap.add_argument("--keep-last-k", type=int, default=3,
+                     help="rolling checkpoints kept on disk (each ~6GB incl. optimizer state)")
+    ap.add_argument("--max-memory-gb", type=float, default=None,
+                     help="hard cap on this process's GPU memory (PyTorch allocator), e.g. to "
+                          "leave room for other GPU apps; pair with a small --micro-batch-size, "
+                          "since going over the cap is an out-of-memory error, not a slowdown")
     args = ap.parse_args()
 
     device = "cuda" if torch.cuda.is_available() else "cpu"
+    if args.max_memory_gb and device == "cuda":
+        total = torch.cuda.get_device_properties(0).total_memory
+        torch.cuda.set_per_process_memory_fraction(min(1.0, args.max_memory_gb * 1e9 / total))
 
     tcfg = TrainConfig(data_dir=args.data_dir, checkpoint_dir=args.checkpoint_dir)
     tcfg.max_steps = args.max_steps
@@ -68,6 +77,7 @@ def main():
     tcfg.save_interval = args.save_interval
     tcfg.sample_interval = args.sample_interval
     tcfg.compile = args.compile
+    tcfg.keep_last_k = args.keep_last_k
 
     mcfg = ModelConfig()
     mcfg.max_seq_len = tcfg.seq_len
@@ -92,17 +102,22 @@ def main():
 
     optimizer = build_optimizer(model, tcfg)
 
+    # Checkpoints load to CPU and are freed once copied in: a payload holds
+    # the source run's optimizer state too (~6GB in all), which would
+    # otherwise sit on the GPU, unused, for the whole run. load_state_dict
+    # copies weights (and optimizer state) onto the parameters' device.
     start_step = 0
+    payload = None
     latest_ckpt = ckpt_dir / "latest.pt"
     if args.resume and latest_ckpt.exists():
-        payload = load_checkpoint(latest_ckpt, map_location=device)
+        payload = load_checkpoint(latest_ckpt, map_location="cpu")
         (model._orig_mod if hasattr(model, "_orig_mod") else model).load_state_dict(payload["model"])
         optimizer.load_state_dict(payload["optimizer"])
         start_step = payload["step"] + 1
         print(f"resumed SFT run from step {start_step}")
     elif args.init_from_checkpoint:
         src_path = Path(args.init_from_checkpoint)
-        payload = load_checkpoint(src_path, map_location=device)
+        payload = load_checkpoint(src_path, map_location="cpu")
         src_cfg = payload.get("model_cfg")
         if src_cfg is not None and (src_cfg.vocab_size, src_cfg.hidden_size, src_cfg.n_layers) != \
                 (mcfg.vocab_size, mcfg.hidden_size, mcfg.n_layers):
@@ -117,6 +132,7 @@ def main():
               f"fresh optimizer/schedule at step 0 — source file untouched")
     else:
         print("WARNING: no --init-from-checkpoint or --resume given — training from random init.")
+    del payload
 
     torch.seed()
 
@@ -185,7 +201,7 @@ def main():
         if step > start_step and step % tcfg.sample_interval == 0:
             text = sample_text(
                 model, tok, device,
-                prompt="### User:\nWhat is the capital of France?\n### Assistant:\n",
+                prompt_ids=chat_prompt_ids(tok, [{"role": "user", "content": "What is the capital of France?"}]),
                 max_new_tokens=100,
             )
             print(f"  [sample] {text!r}")

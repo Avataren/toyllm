@@ -62,9 +62,13 @@ def evaluate(model, dataset, tcfg: TrainConfig, device: str):
 
 @torch.no_grad()
 def sample_text(model, tok: ToyTokenizer, device: str, prompt: str = "The", max_new_tokens: int = 100,
-                 repetition_penalty: float = 1.0):
+                 repetition_penalty: float = 1.0, prompt_ids: list[int] | None = None):
+    """prompt_ids, if given, overrides prompt — pass chat-template ids from
+    toyllm.sft_data.chat_prompt_ids for SFT/DPO checkpoints."""
     model.eval()
-    ids = torch.tensor([tok.encode(prompt)], dtype=torch.long, device=device)
+    if prompt_ids is None:
+        prompt_ids = tok.encode(prompt)
+    ids = torch.tensor([prompt_ids], dtype=torch.long, device=device)
     with torch.autocast(device_type="cuda", dtype=torch.bfloat16):
         out = model.generate(ids, max_new_tokens=max_new_tokens, eos_id=tok.eos_id,
                               repetition_penalty=repetition_penalty)
@@ -94,6 +98,11 @@ def main():
     ap.add_argument("--eval-interval", type=int, default=None)
     ap.add_argument("--save-interval", type=int, default=None)
     ap.add_argument("--sample-interval", type=int, default=None)
+    ap.add_argument("--lr", type=float, default=None, help="peak LR (default: TrainConfig.lr)")
+    ap.add_argument("--min-lr", type=float, default=None, help="floor of the cosine decay")
+    ap.add_argument("--keep-last-k", type=int, default=None,
+                     help="rolling ckpt_<step>.pt files to keep (each ~6GB with optimizer state)")
+    ap.add_argument("--milestone-interval", type=int, default=None)
     ap.add_argument("--log-every", type=int, default=10)
     ap.add_argument("--compile", action="store_true")
     args = ap.parse_args()
@@ -103,7 +112,8 @@ def main():
     mcfg = ModelConfig()
 
     for name in ["max_steps", "warmup_steps", "seq_len", "micro_batch_size", "grad_accum_steps",
-                 "eval_interval", "save_interval", "sample_interval"]:
+                 "eval_interval", "save_interval", "sample_interval", "lr", "min_lr", "keep_last_k",
+                 "milestone_interval"]:
         val = getattr(args, name)
         if val is not None:
             setattr(tcfg, name, val)

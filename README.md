@@ -9,9 +9,12 @@ start/stop sessions rather than 24/7, since it's a personal machine.
 checkpoint is frozen at `checkpoints_frozen/pretrain_20284.pt` (read-only,
 sha256-verified copy of `checkpoints/milestone_20284.pt`) so later
 experiments — SFT, DPO, or anything else — always have an untouched base to
-restart from. Post-training (turning the base model into an instruction-
-following assistant) is in progress; see
-[Post-training: SFT and DPO](#post-training-sft-and-dpo).
+restart from. Post-training (SFT, then DPO) works mechanically but hasn't
+produced a reliable assistant, and [benchmarking](#evaluation) shows why:
+the bottleneck is the base model's knowledge, which post-training can't
+add. The current step is [mid-training](#mid-training-continued-pretraining)
+— continued pretraining on a knowledge-dense mixture — before redoing SFT
+on top of it.
 
 ## Setup
 
@@ -53,6 +56,17 @@ for details):
    chosen/rejected preference pairs.
 9. `python scripts/train_dpo.py` — preference-optimize from the SFT
    checkpoint into `checkpoints_dpo/`.
+
+Evaluation and mid-training (see [Evaluation](#evaluation) and
+[Mid-training](#mid-training-continued-pretraining)):
+
+10. `python scripts/eval_bench.py --checkpoint <ckpt>` — zero-shot
+    benchmark suite (lm-eval-harness formulations), a few minutes per
+    checkpoint.
+11. `./scripts/prepare_midtrain_data.sh` — stream the mid-training mixture
+    into `data/midtrain/`.
+12. `./midtrain.sh` — continued pretraining from the frozen base into
+    `checkpoints_midtrain/` (stop/resume with `./stop.sh` / `./midtrain.sh`).
 
 ## Model
 
@@ -175,9 +189,93 @@ via one concatenated forward pass per micro-batch. It logs `train/acc` —
 the fraction of pairs the policy ranks chosen > rejected relative to the
 reference — alongside loss as the main DPO health signal.
 
-**Current progress:** `data/sft_smoltalk/` is packed (50,000 train / 1,000
-val examples, seq_len 1024, ~22.75M trainable tokens). `train_sft.py` is
-running (`--compile`, lr 1e-5, 2000 steps ≈ 2.6 epochs) — loss dropped from
-2.29 at step 0 to ~1.5-1.6 by step 190 — logging to `checkpoints_sft/`.
-DPO prep/training hasn't been run yet — the scripts are ready, waiting on
-the SFT checkpoint to finish.
+The chat template lives in one place, `toyllm/sft_data.py:render_chat`,
+and inference (`scripts/chat.py`, the in-training samples) must render
+prompts through it (`chat_prompt_ids`). Until that was centralized, the
+hand-built inference prompt dropped the `<|endoftext|>` after every turn,
+so every chat test ran on a format the model was never trained on. Fixing
+it doesn't change greedy answers, but sampled DPO v3 answers to the
+factual probe below went from 28/120 to 51/120 correct.
+
+**Results so far:** SFT v1 (50k smoltalk, 2.6 epochs) and SFT v2 (100k, 4
+epochs, `checkpoints_sft_v2/`, current best) both run; DPO v1 collapsed
+into repetition loops (fixed by length-normalized log-probs), and DPO v2/v3
+avoid that but stay confabulation-prone ("Paris ... population of
+approximately 1.7 billion"). The [evaluation](#evaluation) section shows
+that this isn't a post-training problem.
+
+## Evaluation
+
+`scripts/eval_bench.py` scores a checkpoint zero-shot on eight standard
+benchmarks, using lm-evaluation-harness's prompt formulations, metrics, and
+context/continuation tokenization rule, so the numbers are comparable to
+published lm-eval zero-shot results. It takes a few minutes per
+checkpoint, and results go to `logs/bench/`. Unlike `val_loss` (how well the
+model predicts more FineWeb-Edu) or DPO `val_acc` (how well it ranks
+ultrafeedback pairs), these measure capability, so this is the number to
+check before and after any intervention.
+
+| task (metric) | toyllm base | SFT v2 | DPO v3 | Pythia-410M | SmolLM2-360M |
+|---|---|---|---|---|---|
+| training tokens | 10B | | | 300B | 4T |
+| hellaswag (acc_norm) | 37.9 | 38.7 | 38.9 | 40.4 | 56.3 |
+| arc_easy (acc) | **55.6** | 53.0 | 53.7 | 51.6 | 70.3 |
+| arc_challenge (acc_norm) | **27.1** | 27.8 | 27.7 | 23.7 | 38.2 |
+| piqa (acc_norm) | 66.3 | 65.2 | 64.6 | 67.1 | 71.9 |
+| winogrande (acc) | 50.7 | 51.1 | 50.6 | 52.4 | 59.2 |
+| openbookqa (acc_norm) | **33.2** | 31.8 | 32.4 | 30.0 | 37.0 |
+| sciq (acc) | 78.6 | 78.9 | 79.8 | 80.7 | 91.0 |
+| lambada (acc) | 34.2 | 35.0 | 36.2 | 47.3 | 53.1 |
+| lambada (ppl) | 34.6 | 33.9 | 33.2 | 12.8 | 9.4 |
+| **average** | **48.0** | 47.7 | 48.0 | 49.2 | 59.6 |
+
+(Reference models were run through the same harness via a small
+`transformers` wrapper, not quoted from papers.)
+
+What this says:
+
+- With 30x fewer tokens, the base model almost matches Pythia-410M, and it
+  beats Pythia on the school-science tasks (ARC, OpenBookQA). That's
+  FineWeb-Edu's data quality at work.
+- Its weak spots are narrative and commonsense language: LAMBADA
+  (perplexity 35 vs Pythia's 13), HellaSwag, and Winogrande (at chance).
+  Educational web text has very little fiction or everyday narrative.
+- **SFT and DPO don't change capability at all** (48.0 → 47.7 → 48.0). They
+  change format and style, not knowledge. A factual probe (40 easy
+  questions, greedy decoding) confirms it from the other side: few-shot,
+  the base model gets only 22/40, answering "Milan" for Italy's capital,
+  "Pluto" for the largest planet, and "Thomas Jefferson" for the first US
+  president, and it can't do 7x8. SFT v2 gets 23/40 and fixes about as many
+  answers as it breaks. The confabulation seen in every SFT/DPO run comes
+  from the base model, so more SFT/DPO tuning can't fix it.
+- Sampling temperature matters a lot at this size. On the same probe, SFT
+  v2 got ~50% right at T=0.3-0.5 but 35% at T=0.8, which is why
+  `scripts/chat.py` now defaults to 0.5.
+
+## Mid-training (continued pretraining)
+
+Since the bottleneck is the base model, the next step is more pretraining,
+on better data. FineWeb-Edu `sample-10BT` is already used up
+(`data/prepare_state.json`), so new data is needed either way.
+`scripts/prepare_midtrain_data.sh` streams a 1B-token mixture into
+`data/midtrain/` (~2GB, a few minutes):
+
+| source | share | why |
+|---|---|---|
+| FineWeb-Edu `sample-100BT` (fresh docs) | 40% | replay of the pretraining distribution, to limit forgetting |
+| Wikipedia (en, 2023-11) | 25% | dense encyclopedic facts: the probe's capital/planet/president misses |
+| Cosmopedia v2 (SmolLM corpus) | 20% | synthetic textbooks and stories: narrative text for LAMBADA/HellaSwag, plus science explanations |
+| FineMath 4+ | 15% | step-by-step math (the base model can't do 7x8) |
+
+`./midtrain.sh` then continues training from the frozen base checkpoint
+(read-only, as always) into `checkpoints_midtrain/`. The LR is re-warmed to
+1e-4 over 100 steps, then cosine-decayed to 1e-5 over 2035 steps (1B
+tokens, ~30h with `--compile`); the decay on high-quality data is where
+annealing's gains come from. It stops and resumes like pretraining
+(`./stop.sh`, then `./midtrain.sh` again) and keeps at most 2 rolling
+checkpoints, ~18GB.
+
+When it finishes: run `eval_bench.py` on it and compare against the 48.0
+above. If it helped, redo SFT from it, preferably on
+`--dataset smol-smoltalk` (the SmolLM2 authors' cut of smoltalk for
+sub-1B models), then rerun the benchmarks and the chat probe.
