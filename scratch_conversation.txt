@@ -5,3 +5,4 @@ Thanks. Let's switch topics - can you explain what recursion means in programmin
 Can you give a simple example of a recursive function?
 Going back to what I asked earlier, what was the hobby you recommended?
 Alright, one last thing - can you write a short two-sentence story about a robot learning to paint?
+Actually, one more: can you write a sad song?
